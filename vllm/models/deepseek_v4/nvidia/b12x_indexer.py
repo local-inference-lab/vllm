@@ -189,6 +189,10 @@ def _run_paged_topk(
     if shared_page_table:
         _assert_prefill_route(binding.runtime)
     module.run(binding)
+    if scores is None:
+        from vllm.v1.attention.backends.mla.sparse_utils import triton_sort_topk_ids
+
+        triton_sort_topk_ids(output)
 
 
 class B12xC4SparseIndexer(nn.Module):
@@ -246,6 +250,19 @@ class B12xC4SparseIndexer(nn.Module):
             persistent=False,
         )
         set_b12x_preparation_provider(self, self)
+        from vllm.config import get_current_vllm_config
+
+        try:
+            config = get_current_vllm_config()
+        except AssertionError:
+            config = None
+        kernel_config = getattr(config, "kernel_config", None)
+        if kernel_config is not None and kernel_config.enable_jit_warmup:
+            from vllm.v1.attention.backends.mla.sparse_utils import (
+                _SORT_TOPK_IDS_KERNEL,
+            )
+
+            _SORT_TOPK_IDS_KERNEL.register_warmup(topk=self.topk_tokens)
 
     def _set_active_width(
         self, seq_lens: torch.Tensor, block_table: torch.Tensor
