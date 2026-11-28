@@ -28,6 +28,10 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerMetadataBuilder,
 )
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    _SORT_TOPK_IDS_KERNEL,
+    triton_sort_topk_ids,
+)
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.block_table import get_block_table_width
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -221,6 +225,8 @@ def _run_paged_topk(
         output_scores=scores,
     )
     module.run(binding)
+    if scores is None:
+        triton_sort_topk_ids(output)
 
 
 @triton.jit
@@ -296,6 +302,7 @@ def _merge_dcp_topk(
     )
 
     stable_topk_from_gathered_candidates_cutedsl(gathered, topk, out=indices)
+    triton_sort_topk_ids(indices)
 
 
 class B12xSparseIndexer(nn.Module):
@@ -363,6 +370,9 @@ class B12xSparseIndexer(nn.Module):
         if not getattr(self, "b12x_preparation_suppressed", False):
             set_b12x_preparation_provider(self, self)
         self._register_score_collectives()
+        kernel_config = getattr(config, "kernel_config", None)
+        if kernel_config is not None and kernel_config.enable_jit_warmup:
+            _SORT_TOPK_IDS_KERNEL.register_warmup(topk=self.topk_tokens)
 
     def _register_score_collectives(self) -> None:
         if self.dcp_world_size <= 1:

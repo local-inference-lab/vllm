@@ -131,6 +131,9 @@ def _merge_dcp_topk_global(
     stable_topk_from_gathered_candidates_cutedsl(
         gathered, topk_tokens, out=topk_indices
     )
+    from vllm.v1.attention.backends.mla.sparse_utils import triton_sort_topk_ids
+
+    triton_sort_topk_ids(topk_indices)
 
 
 def dcp_gather_kv_rows(
@@ -914,6 +917,11 @@ class SparseAttnIndexer(CustomOp):
 
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
+                from vllm.v1.attention.backends.mla.sparse_utils import (
+                    _SORT_TOPK_IDS_KERNEL,
+                )
+
+                _SORT_TOPK_IDS_KERNEL.register_warmup(topk=self.topk_tokens)
 
     @property
     def cp_kv_cache_interleave_size(self) -> int:

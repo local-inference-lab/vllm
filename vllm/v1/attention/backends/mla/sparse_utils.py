@@ -717,4 +717,126 @@ def triton_filter_and_convert_dcp_index(
     return out
 
 
+class SortTopkIdsKernel(VllmTritonJitKernel["SortTopkIdsKernel.CompileKey"]):
+    """Sort valid top-k IDs ascending in-place, pushing -1 sentinels to the tail."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        topk: int
+        block_n: int
+        num_warps: int
+
+    @staticmethod
+    @triton.jit(do_not_specialize=["ids_stride0", "ids_stride1"])
+    def kernel(
+        token_indices,  # int32 [num_tokens, TOPK]
+        TOPK: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        ids_stride0,
+        ids_stride1,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_N)
+        mask = offs < TOPK
+        vals = tl.load(
+            token_indices + row * ids_stride0 + offs * ids_stride1,
+            mask=mask,
+            other=-1,
+        )
+        sentinel = tl.full([BLOCK_N], 2147483647, tl.int32)
+        sort_key = tl.where(mask & (vals >= 0), vals, sentinel)
+        sorted_key = tl.sort(sort_key, descending=False)
+        res = tl.where(sorted_key == sentinel, -1, sorted_key)
+        tl.store(
+            token_indices + row * ids_stride0 + offs * ids_stride1,
+            res,
+            mask=mask,
+        )
+
+    def dispatch(  # type: ignore[override]
+        self,
+        *,
+        TOPK: int,
+    ) -> CompileKey:
+        block_n = max(16, triton.next_power_of_2(TOPK))
+        num_warps = 8 if block_n >= 1024 else 4
+        return self.CompileKey(
+            topk=TOPK,
+            block_n=block_n,
+            num_warps=num_warps,
+        )
+
+    def get_warmup_keys(
+        self,
+        vllm_config: VllmConfig,
+        *,
+        topk: int | None = None,
+    ) -> list[CompileKey]:
+        resolved_topk = (
+            int(topk)
+            if topk is not None
+            else int(getattr(vllm_config.model_config.hf_text_config, "index_topk", 0))
+        )
+        if resolved_topk <= 1 or resolved_topk > 2048:
+            return []
+        return self._trace_dispatch(self.dispatch)(TOPK=resolved_topk)
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        return dict(
+            token_indices=TritonWarmupTensor(
+                torch.int32,
+                shape=(1, compile_key.topk),
+                strides=(16, 1),
+            ),
+            TOPK=compile_key.topk,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        token_indices: torch.Tensor,
+        *,
+        TOPK: int,
+    ) -> LaunchSpec:
+        block_n = max(16, triton.next_power_of_2(TOPK))
+        num_warps = 8 if block_n >= 1024 else 4
+        return (token_indices.shape[0],), dict(
+            BLOCK_N=block_n,
+            ids_stride0=token_indices.stride(0),
+            ids_stride1=token_indices.stride(1),
+            num_warps=num_warps,
+        )
+
+
+def triton_sort_topk_ids(token_indices: torch.Tensor) -> None:
+    """Sort valid top-k IDs ascending in-place, pushing -1 sentinels to the tail.
+
+    Canonicalizing selected IDs removes non-deterministic slot ordering emitted
+    by parallel radix-select kernels and rank-major DCP candidate gathers, so
+    downstream sparse-MLA online-softmax tiles always accumulate keys in the
+    same order across identical replays.
+    """
+    assert token_indices.dtype == torch.int32
+    assert token_indices.ndim == 2
+    if token_indices.numel() == 0:
+        return
+    topk = int(token_indices.shape[1])
+    if topk <= 1:
+        return
+    if not token_indices.is_cuda or topk > 2048:
+        sentinel = 2147483647
+        keys = torch.where(
+            token_indices >= 0,
+            token_indices,
+            torch.full_like(token_indices, sentinel),
+        )
+        sorted_keys, _ = torch.sort(keys, dim=-1, descending=False)
+        token_indices.copy_(
+            torch.where(sorted_keys == sentinel, -1, sorted_keys).to(torch.int32)
+        )
+        return
+    _SORT_TOPK_IDS_KERNEL(token_indices, TOPK=topk)
+
+
 _CONVERT_REQ_INDEX_TO_GLOBAL_INDEX_KERNEL = ConvertReqIndexToGlobalIndexKernel()
+_SORT_TOPK_IDS_KERNEL = SortTopkIdsKernel()
